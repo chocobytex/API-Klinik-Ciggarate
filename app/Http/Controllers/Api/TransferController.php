@@ -57,9 +57,9 @@ class TransferController extends Controller
             'items.*.jumlah' => ['required', 'integer', 'min:1', 'max:1000000'],
         ]);
 
-        $dariToko = in_array($data['from'], Transfer::TOKO, true);
+        $dariToko = in_array($data['from'], Transfer::stores(), true);
 
-        if (! $dariToko && ! in_array($data['to'], Transfer::TOKO, true)) {
+        if (! $dariToko && ! in_array($data['to'], Transfer::stores(), true)) {
             throw ValidationException::withMessages(['to' => 'Salah satu lokasi harus toko.']);
         }
 
@@ -152,7 +152,7 @@ class TransferController extends Controller
     // Lokasi di luar toko (KANTOR, WAFA, dll.) tidak punya stok
     private function ubahStok(int $productId, string $lokasi, int $selisih): void
     {
-        if (! in_array($lokasi, Transfer::TOKO, true)) {
+        if (! in_array($lokasi, Transfer::stores(), true)) {
             return;
         }
 

@@ -69,8 +69,8 @@ class ProductController extends Controller
     private function simpan(Request $request, Product $product): Product
     {
         $data = $request->validate($this->rules($product->exists ? $product : null) + [
-            'stok_outlet' => ['sometimes', 'array:Store Dawe,Store Kaligelis,Store Peganjaran,Store Sarpon'],
-            'stok_outlet.*' => ['required', 'numeric'],
+            'stok_outlet' => ['sometimes', 'array:'.implode(',', config('outlets.stores', []))],
+            'stok_outlet.*' => ['required', 'numeric', 'min:0'],
         ]);
         $outlet = $data['stok_outlet'] ?? [];
         unset($data['stok_outlet'], $data['stok']);
@@ -194,6 +194,7 @@ class ProductController extends Controller
                 $data = (new ProductResource($product))->resolve();
                 fputcsv($out, array_map(function ($k) use ($data) {
                     $nilai = (string) $data[$k];
+
                     // cegah formula injection di Excel
                     return preg_match('/^[=+\-@]/', $nilai) ? "'".$nilai : $nilai;
                 }, $kolom), ',', '"', '');

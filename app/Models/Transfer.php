@@ -6,7 +6,10 @@ use Illuminate\Database\Eloquent\Model;
 
 class Transfer extends Model
 {
-    public const TOKO = ['Store Dawe', 'Store Kaligelis', 'Store Peganjaran', 'Store Sarpon'];
+    public static function stores(): array
+    {
+        return config('outlets.stores', []);
+    }
 
     protected $fillable = ['reference', 'tag', 'type', 'from_location', 'to_location', 'expected_arrival', 'status'];
 

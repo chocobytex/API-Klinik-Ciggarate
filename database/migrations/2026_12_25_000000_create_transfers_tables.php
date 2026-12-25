@@ -23,7 +23,7 @@ return new class extends Migration
         Schema::create('transfer_items', function (Blueprint $table) {
             $table->id();
             $table->foreignId('transfer_id')->constrained()->cascadeOnDelete();
-            $table->unsignedBigInteger('product_id')->index();
+            $table->foreignId('product_id')->constrained('products')->restrictOnDelete();
             $table->unsignedInteger('quantity');
             $table->unsignedInteger('received')->default(0);
         });

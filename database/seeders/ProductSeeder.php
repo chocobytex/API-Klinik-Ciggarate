@@ -22,9 +22,17 @@ class ProductSeeder extends Seeder
         foreach ($data as [$nama, $sku, $stok, $satuan, $harga, $waktu]) {
             $t = Carbon::parse($waktu, 'Asia/Jakarta')->setTimezone(config('app.timezone'));
 
-            DB::table('products')->updateOrInsert(['sku' => $sku], [
-                'nama' => $nama, 'stok' => $stok, 'satuan' => $satuan, 'harga' => $harga,
-                'tipe' => 'ROKOK', 'vendor' => 'ROKOK', 'created_at' => $t, 'updated_at' => $t,
+            DB::table('products')->updateOrInsert(['code' => $sku], [
+                'name' => $nama,
+                'stock' => $stok,
+                'unit' => $satuan,
+                'price' => $harga,
+                'type' => 'ROKOK',
+                'vendor' => 'ROKOK',
+                'is_active' => true,
+                'track_inventory' => true,
+                'created_at' => $t,
+                'updated_at' => $t,
             ]);
         }
     }

@@ -8,19 +8,20 @@ use Illuminate\Support\Facades\DB;
 
 class InventoryController extends Controller
 {
-    private const OUTLETS = ['Store Dawe', 'Store Kaligelis', 'Store Peganjaran', 'Store Sarpon'];
     private const PER_PAGE = 50;
 
     public function index(Request $request)
     {
+        $allOutlets = config('outlets.stores', []);
+
         $request->validate([
             'tab' => 'nullable|in:semua,sedikit',
             'search' => 'nullable|string',
-            'outlet' => 'nullable|in:' . implode(',', self::OUTLETS),
+            'outlet' => 'nullable|in:'.implode(',', $allOutlets),
             'page' => 'nullable|integer|min:1',
         ]);
 
-        $outlets = $request->outlet ? [$request->outlet] : self::OUTLETS;
+        $outlets = $request->outlet ? [$request->outlet] : $allOutlets;
 
         $semua = DB::table('products')->where('is_active', 1)->where('track_inventory', 1);
 
@@ -35,7 +36,7 @@ class InventoryController extends Controller
         $query = clone ($request->tab === 'sedikit' ? $sedikit : $semua);
 
         if ($request->filled('search')) {
-            $like = '%' . $request->search . '%';
+            $like = '%'.$request->search.'%';
             $query->where(fn ($q) => $q->where('name', 'like', $like)->orWhere('code', 'like', $like));
         }
 
@@ -48,11 +49,11 @@ class InventoryController extends Controller
         $stok = DB::table('product_stocks')->whereIn('product_id', $ids)->get()
             ->groupBy('product_id')->map(fn ($rows) => $rows->pluck('quantity', 'outlet'));
 
-        // Incoming: sisa barang dari transfer yang masih dibuka
+        // Incoming: sisa barang dari transfer yang masih dibuka atau baru diterima sebagian
         $incoming = [];
         $rows = DB::table('transfer_items as i')
             ->join('transfers as t', 't.id', '=', 'i.transfer_id')
-            ->where('t.status', 'dibuka')
+            ->whereIn('t.status', ['dibuka', 'sebagian'])
             ->whereIn('i.product_id', $ids)
             ->get(['i.product_id', 't.to_location', 'i.quantity', 'i.received']);
 
@@ -83,12 +84,12 @@ class InventoryController extends Controller
 
     public function update(Request $request)
     {
-        abort_unless($request->user()?->role === 'admin', 403, 'Khusus admin');
+        $allOutlets = config('outlets.stores', []);
 
         $data = $request->validate([
             'items' => 'required|array|min:1',
             'items.*.id' => 'required|exists:products,id',
-            'items.*.outlet' => 'required|in:' . implode(',', self::OUTLETS),
+            'items.*.outlet' => 'required|in:'.implode(',', $allOutlets),
             'items.*.quantity' => 'required|numeric|min:0',
         ]);
 

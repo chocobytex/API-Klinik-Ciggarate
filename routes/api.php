@@ -15,6 +15,9 @@ Route::middleware('throttle:5,1')->group(function () {
 
 // Wajib login (header: Authorization: Bearer <token>)
 Route::middleware('auth:sanctum')->group(function () {
+    Route::get('me', [AuthController::class, 'me']);
+    Route::post('logout', [AuthController::class, 'logout']);
+
     // Khusus admin. Harus di atas, supaya products/export tidak dianggap {product}
     Route::middleware(EnsureAdmin::class)->group(function () {
         Route::post('register', [AuthController::class, 'register']);
@@ -35,14 +38,6 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::prefix('katalog')->group(function () {
         Route::get('produk', [ProductController::class, 'index']);
         Route::get('transfer', [TransferController::class, 'index']);
-
-        // Masih kosong, menunggu dibuat
-        foreach (['inventaris', 'koleksi'] as $menu) {
-            Route::get($menu, fn () => response()->json([
-                'message' => "Data $menu",
-                'data' => [],
-            ]));
-        }
     });
 });
 
