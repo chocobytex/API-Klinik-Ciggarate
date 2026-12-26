@@ -10,7 +10,13 @@ class EnsureAdmin
 {
     public function handle(Request $request, Closure $next): Response
     {
-        abort_unless($request->user()?->role === 'admin', 403, 'Khusus admin');
+        $user = $request->user();
+
+        abort_unless(
+            $user && $user->is_active && $user->isAdmin(),
+            403,
+            'Khusus owner atau admin'
+        );
 
         return $next($request);
     }
