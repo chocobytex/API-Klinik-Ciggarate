@@ -6,6 +6,7 @@ use Illuminate\Support\Facades\Route;
 
 Route::middleware('auth:sanctum')->group(function () {
     Route::get('inventory', [InventoryController::class, 'index']);
+    Route::get('inventory/movements', [InventoryController::class, 'movements']);
     Route::get('katalog/inventaris', [InventoryController::class, 'index']);
 
     Route::middleware(EnsureAdmin::class)->group(function () {

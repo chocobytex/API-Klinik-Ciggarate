@@ -3,28 +3,53 @@
 namespace App\Models;
 
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Database\Eloquent\Relations\HasMany;
+use Illuminate\Database\Eloquent\Relations\HasOne;
+use Illuminate\Database\Eloquent\SoftDeletes;
 
 class Product extends Model
 {
+    use SoftDeletes;
+
     protected $fillable = [
-        'code', 'name', 'unit', 'price', 'type', 'vendor', 'is_active', 'buying_price',
-        'track_inventory', 'alert_at', 'collections', 'raw', 'stock',
+        'category_id',
+        'name',
+        'sku_prefix',
+        'base_unit',
+        'description',
+        'is_active',
     ];
 
-    protected $attributes = ['unit' => 'pcs', 'price' => 0, 'is_active' => true, 'track_inventory' => true, 'stock' => 0];
-
-    protected $casts = [
-        'price' => 'integer', 'buying_price' => 'integer', 'stock' => 'integer',
-        'is_active' => 'boolean', 'track_inventory' => 'boolean', 'raw' => 'array',
-    ];
-
-    public function stocks()
+    protected function casts(): array
     {
-        return $this->hasMany(ProductStock::class);
+        return [
+            'is_active' => 'boolean',
+        ];
     }
 
-    public function components()
+    public function category(): BelongsTo
     {
-        return $this->hasMany(ProductComponent::class);
+        return $this->belongsTo(Category::class);
+    }
+
+    public function variants(): HasMany
+    {
+        return $this->hasMany(ProductVariant::class);
+    }
+
+    public function defaultVariant(): HasOne
+    {
+        return $this->hasOne(ProductVariant::class)->where('is_default', true);
+    }
+
+    public function outletStocks(): HasMany
+    {
+        return $this->hasMany(OutletStock::class);
+    }
+
+    public function stockMovements(): HasMany
+    {
+        return $this->hasMany(StockMovement::class);
     }
 }

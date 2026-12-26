@@ -4,203 +4,293 @@ namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
 use App\Http\Resources\ProductResource;
+use App\Models\OutletStock;
 use App\Models\Product;
-use App\Models\ProductComponent;
-use App\Models\ProductStock;
+use App\Models\StockMovement;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\Request;
-use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\Validator;
 use Illuminate\Validation\Rule;
-use Illuminate\Validation\ValidationException;
 
 class ProductController extends Controller
 {
     private const SORT = [
-        'nama' => 'name', 'stok' => 'stock', 'harga' => 'price', 'tipe' => 'type', 'vendor' => 'vendor',
-        'tanggal_dibuat' => 'created_at', 'tanggal_diperbarui' => 'updated_at',
+        'name' => 'name',
+        'created_at' => 'created_at',
+        'updated_at' => 'updated_at',
     ];
 
     public function index(Request $request)
     {
         $limit = min(max($request->integer('limit', 50), 1), 200);
 
-        return ProductResource::collection($this->filtered($request)->paginate($limit)->withQueryString())
-            ->additional(['jumlah' => [
-                'semua' => Product::count(),
-                'aktif' => Product::where('is_active', true)->count(),
-                'nonaktif' => Product::where('is_active', false)->count(),
-            ]]);
+        $paginator = $this->filtered($request)
+            ->with(['category', 'variants', 'outletStocks.outlet'])
+            ->paginate($limit)
+            ->withQueryString();
+
+        return ProductResource::collection($paginator)
+            ->additional([
+                'summary' => [
+                    'all' => Product::count(),
+                    'active' => Product::where('is_active', true)->count(),
+                    'inactive' => Product::where('is_active', false)->count(),
+                ],
+            ]);
     }
 
     public function show(Product $product)
     {
-        return new ProductResource($product->load('stocks', 'components.component'));
+        return new ProductResource($product->load(['category', 'variants', 'outletStocks.outlet']));
     }
 
     public function store(Request $request)
     {
-        $product = DB::transaction(fn () => $this->simpan($request, new Product));
+        $data = $request->validate([
+            'category_id' => ['required', 'integer', 'exists:categories,id'],
+            'name' => ['required', 'string', 'max:180'],
+            'sku_prefix' => ['nullable', 'string', 'max:50'],
+            'base_unit' => ['sometimes', 'required', 'string', 'max:20'],
+            'description' => ['nullable', 'string'],
+            'is_active' => ['sometimes', 'boolean'],
+            'variants' => ['required', 'array', 'min:1'],
+            'variants.*.name' => ['required', 'string', 'max:100'],
+            'variants.*.sku' => ['required', 'string', 'max:80', 'distinct', 'unique:product_variants,sku'],
+            'variants.*.barcode' => ['nullable', 'string', 'max:80', 'distinct', 'unique:product_variants,barcode'],
+            'variants.*.unit_name' => ['sometimes', 'required', 'string', 'max:20'],
+            'variants.*.qty_multiplier' => ['sometimes', 'required', 'integer', 'min:1'],
+            'variants.*.cost_price' => ['sometimes', 'integer', 'min:0'],
+            'variants.*.base_price' => ['required', 'integer', 'min:0'],
+            'variants.*.is_default' => ['sometimes', 'boolean'],
+            'variants.*.is_active' => ['sometimes', 'boolean'],
+            'outlet_stocks' => ['sometimes', 'array'],
+            'outlet_stocks.*.outlet_id' => ['required', 'integer', 'distinct', 'exists:outlets,id'],
+            'outlet_stocks.*.stock_qty' => ['required', 'integer', 'min:0'],
+            'outlet_stocks.*.low_stock_threshold' => ['nullable', 'integer', 'min:0'],
+        ]);
 
-        return (new ProductResource($product))->response()->setStatusCode(201);
+        $product = DB::transaction(function () use ($data, $request) {
+            $product = Product::create([
+                'category_id' => $data['category_id'],
+                'name' => $data['name'],
+                'sku_prefix' => $data['sku_prefix'] ?? null,
+                'base_unit' => $data['base_unit'] ?? 'bks',
+                'description' => $data['description'] ?? null,
+                'is_active' => $data['is_active'] ?? true,
+            ]);
+
+            $hasDefault = collect($data['variants'])->contains(fn ($v) => ! empty($v['is_default']));
+
+            foreach ($data['variants'] as $index => $variantData) {
+                $product->variants()->create([
+                    'name' => $variantData['name'],
+                    'sku' => $variantData['sku'],
+                    'barcode' => $variantData['barcode'] ?? null,
+                    'unit_name' => $variantData['unit_name'] ?? $product->base_unit,
+                    'qty_multiplier' => $variantData['qty_multiplier'] ?? 1,
+                    'cost_price' => $variantData['cost_price'] ?? 0,
+                    'base_price' => $variantData['base_price'],
+                    'is_default' => $hasDefault ? (bool) ($variantData['is_default'] ?? false) : $index === 0,
+                    'is_active' => $variantData['is_active'] ?? true,
+                ]);
+            }
+
+            foreach ($data['outlet_stocks'] ?? [] as $stockData) {
+                OutletStock::create([
+                    'outlet_id' => $stockData['outlet_id'],
+                    'product_id' => $product->id,
+                    'stock_qty' => $stockData['stock_qty'],
+                    'low_stock_threshold' => $stockData['low_stock_threshold'] ?? null,
+                    'updated_at' => now(),
+                ]);
+
+                if ($stockData['stock_qty'] > 0) {
+                    StockMovement::create([
+                        'outlet_id' => $stockData['outlet_id'],
+                        'product_id' => $product->id,
+                        'user_id' => $request->user()->id,
+                        'type' => 'import',
+                        'qty_delta' => $stockData['stock_qty'],
+                        'stock_before' => 0,
+                        'stock_after' => $stockData['stock_qty'],
+                        'reference_type' => Product::class,
+                        'reference_id' => $product->id,
+                        'note' => 'Stok awal produk',
+                        'created_at' => now(),
+                    ]);
+                }
+            }
+
+            return $product;
+        });
+
+        return (new ProductResource($product->load(['category', 'variants', 'outletStocks.outlet'])))
+            ->response()
+            ->setStatusCode(201);
     }
 
     public function update(Request $request, Product $product)
     {
-        DB::transaction(fn () => $this->simpan($request, $product));
+        $data = $request->validate([
+            'category_id' => ['sometimes', 'required', 'integer', 'exists:categories,id'],
+            'name' => ['sometimes', 'required', 'string', 'max:180'],
+            'sku_prefix' => ['nullable', 'string', 'max:50'],
+            'base_unit' => ['sometimes', 'required', 'string', 'max:20'],
+            'description' => ['nullable', 'string'],
+            'is_active' => ['sometimes', 'boolean'],
+            'variants' => ['sometimes', 'array', 'min:1'],
+            'variants.*.id' => ['sometimes', 'integer', Rule::exists('product_variants', 'id')->where('product_id', $product->id)],
+            'variants.*.name' => ['required', 'string', 'max:100'],
+            'variants.*.sku' => ['required', 'string', 'max:80', 'distinct'],
+            'variants.*.barcode' => ['nullable', 'string', 'max:80', 'distinct'],
+            'variants.*.unit_name' => ['sometimes', 'required', 'string', 'max:20'],
+            'variants.*.qty_multiplier' => ['sometimes', 'required', 'integer', 'min:1'],
+            'variants.*.cost_price' => ['sometimes', 'integer', 'min:0'],
+            'variants.*.base_price' => ['required', 'integer', 'min:0'],
+            'variants.*.is_default' => ['sometimes', 'boolean'],
+            'variants.*.is_active' => ['sometimes', 'boolean'],
+            'outlet_stocks' => ['sometimes', 'array'],
+            'outlet_stocks.*.outlet_id' => ['required', 'integer', 'distinct', 'exists:outlets,id'],
+            'outlet_stocks.*.stock_qty' => ['required', 'integer', 'min:0'],
+            'outlet_stocks.*.low_stock_threshold' => ['nullable', 'integer', 'min:0'],
+        ]);
 
-        return new ProductResource($product);
+        if (! empty($data['variants'])) {
+            foreach ($data['variants'] as $index => $variantData) {
+                $variantId = $variantData['id'] ?? null;
+                $skuRules = ['required', 'string', 'max:80', Rule::unique('product_variants', 'sku')->ignore($variantId)];
+                $barcodeRules = ['nullable', 'string', 'max:80', Rule::unique('product_variants', 'barcode')->ignore($variantId)];
+
+                validator($variantData, [
+                    'sku' => $skuRules,
+                    'barcode' => $barcodeRules,
+                ])->validate();
+            }
+        }
+
+        DB::transaction(function () use ($data, $product, $request) {
+            $productFields = collect($data)->only([
+                'category_id',
+                'name',
+                'sku_prefix',
+                'base_unit',
+                'description',
+                'is_active',
+            ])->all();
+
+            if ($productFields) {
+                $product->update($productFields);
+            }
+
+            if (! empty($data['variants'])) {
+                foreach ($data['variants'] as $variantData) {
+                    $variantId = $variantData['id'] ?? null;
+                    $payload = [
+                        'name' => $variantData['name'],
+                        'sku' => $variantData['sku'],
+                        'barcode' => $variantData['barcode'] ?? null,
+                        'unit_name' => $variantData['unit_name'] ?? $product->base_unit,
+                        'qty_multiplier' => $variantData['qty_multiplier'] ?? 1,
+                        'cost_price' => $variantData['cost_price'] ?? 0,
+                        'base_price' => $variantData['base_price'],
+                        'is_default' => (bool) ($variantData['is_default'] ?? false),
+                        'is_active' => $variantData['is_active'] ?? true,
+                    ];
+
+                    if ($variantId) {
+                        $product->variants()->whereKey($variantId)->update($payload);
+                    } else {
+                        $product->variants()->create($payload);
+                    }
+                }
+            }
+
+            foreach ($data['outlet_stocks'] ?? [] as $stockData) {
+                $stock = OutletStock::lockForUpdate()
+                    ->where('outlet_id', $stockData['outlet_id'])
+                    ->where('product_id', $product->id)
+                    ->first();
+
+                $before = $stock?->stock_qty ?? 0;
+                $after = (int) $stockData['stock_qty'];
+
+                OutletStock::updateOrCreate(
+                    ['outlet_id' => $stockData['outlet_id'], 'product_id' => $product->id],
+                    [
+                        'stock_qty' => $after,
+                        'low_stock_threshold' => $stockData['low_stock_threshold'] ?? $stock?->low_stock_threshold,
+                        'updated_at' => now(),
+                    ]
+                );
+
+                if ($before !== $after) {
+                    StockMovement::create([
+                        'outlet_id' => $stockData['outlet_id'],
+                        'product_id' => $product->id,
+                        'user_id' => $request->user()->id,
+                        'type' => 'opname',
+                        'qty_delta' => $after - $before,
+                        'stock_before' => $before,
+                        'stock_after' => $after,
+                        'reference_type' => Product::class,
+                        'reference_id' => $product->id,
+                        'note' => 'Pembaruan stok via edit produk',
+                        'created_at' => now(),
+                    ]);
+                }
+            }
+        });
+
+        return new ProductResource($product->refresh()->load(['category', 'variants', 'outletStocks.outlet']));
     }
 
     public function destroy(Product $product)
     {
         DB::transaction(function () use ($product) {
-            ProductStock::where('product_id', $product->id)->delete();
-            ProductComponent::where('product_id', $product->id)
-                ->orWhere('component_id', $product->id)->delete();
+            $product->variants()->delete();
             $product->delete();
         });
 
         return response()->noContent();
     }
 
-    // Stok diubah per toko; products.stock selalu jumlah dari semua toko
-    private function simpan(Request $request, Product $product): Product
-    {
-        $data = $request->validate($this->rules($product->exists ? $product : null) + [
-            'stok_outlet' => ['sometimes', 'array:'.implode(',', config('outlets.stores', []))],
-            'stok_outlet.*' => ['required', 'numeric', 'min:0'],
-        ]);
-        $outlet = $data['stok_outlet'] ?? [];
-        unset($data['stok_outlet'], $data['stok']);
-
-        $product->fill($this->kolom($data))->save();
-
-        foreach ($outlet as $toko => $jumlah) {
-            ProductStock::updateOrCreate(
-                ['product_id' => $product->id, 'outlet' => $toko],
-                ['quantity' => $jumlah]
-            );
-        }
-
-        if ($outlet) {
-            $product->update(['stock' => ProductStock::where('product_id', $product->id)->sum('quantity')]);
-        }
-
-        return $product->load('stocks', 'components.component');
-    }
-
-    // Impor CSV ekspor produk (form-data, field: file). SKU sama akan diperbarui.
-    public function import(Request $request)
-    {
-        $request->validate(['file' => ['required', 'file', 'mimes:csv,txt', 'max:5120']]);
-        set_time_limit(300);
-
-        $csv = fopen($request->file('file')->getRealPath(), 'r');
-        $header = fgetcsv($csv, null, ',', '"', '') ?: [];
-        $header[0] = preg_replace('/^\xEF\xBB\xBF/', '', $header[0] ?? '');
-
-        if (array_diff(['SKU', 'Name', 'Price', 'CreatedAt', 'IsActive'], $header)) {
-            throw ValidationException::withMessages(['file' => 'Kolom CSV tidak sesuai format ekspor produk.']);
-        }
-
-        $hasil = DB::transaction(function () use ($csv, $header) {
-            $hasil = ['baru' => 0, 'diperbarui' => 0, 'tidak_berubah' => 0];
-            $baris = 1;
-            $stokToko = [];
-            $komposisi = [];
-
-            while (($kolom = fgetcsv($csv, null, ',', '"', '')) !== false) {
-                $baris++;
-                if (count($kolom) !== count($header)) {
-                    throw ValidationException::withMessages(['file' => "Baris $baris: jumlah kolom tidak sesuai."]);
-                }
-                $row = array_combine($header, $kolom);
-
-                $stok = 0;
-                foreach ($row as $nama => $nilai) {
-                    if (str_starts_with($nama, 'Inventory ')) {
-                        $stok += (int) $nilai;
-                    }
-                }
-
-                $data = [
-                    'nama' => $row['Name'],
-                    'sku' => $row['SKU'],
-                    'harga' => $row['Price'],
-                    'harga_beli' => ($row['BuyingPrice'] ?? '') !== '' ? $row['BuyingPrice'] : null,
-                    'satuan' => ($row['UnitOfMeasurement'] ?? '') ?: 'pcs',
-                    'tipe' => ($row['Type'] ?? '') ?: null,
-                    'vendor' => ($row['Vendor'] ?? '') ?: null,
-                    'aktif' => strcasecmp($row['IsActive'], 'True') === 0,
-                    'stok' => $stok,
-                ];
-
-                // kolom code bisa berisi SKU atau Handle, cocokkan keduanya agar tidak dobel
-                $product = Product::where('code', $row['SKU'])->first()
-                    ?? Product::where('code', $row['Handle'] ?? '')->first()
-                    ?? new Product;
-                $data['sku'] = $product->code ?? $row['SKU'];
-                $cek = Validator::make($data, $this->rules($product->exists ? $product : null));
-                if ($cek->fails()) {
-                    throw ValidationException::withMessages(['file' => "Baris $baris: ".$cek->errors()->first()]);
-                }
-
-                $product->fill($this->kolom($data) + [
-                    'raw' => $row,
-                    'track_inventory' => strcasecmp($row['TrackInventory'] ?? 'True', 'True') === 0,
-                    'alert_at' => ($row['AlertAtStock'] ?? '') !== '' ? $row['AlertAtStock'] : null,
-                    'collections' => ($row['Collections'] ?? '') ?: null,
-                ]);
-                if (! $product->exists) {
-                    $dibuat = Carbon::parse($row['CreatedAt'])->setTimezone(config('app.timezone'));
-                    $product->created_at = $dibuat;
-                    $product->updated_at = $dibuat;
-                    $hasil['baru']++;
-                } else {
-                    $hasil[$product->isDirty() ? 'diperbarui' : 'tidak_berubah']++;
-                }
-                $product->save();
-
-                foreach ($row as $nama => $nilai) {
-                    if (str_starts_with($nama, 'Inventory ')) {
-                        $stokToko[$product->id][substr($nama, strlen('Inventory '))] = (float) $nilai;
-                    }
-                }
-                $komposisi[$product->id] = $row['CompositeProducts'] ?? '';
-            }
-
-            $this->simpanRelasi($stokToko, $komposisi);
-
-            return $hasil;
-        });
-
-        fclose($csv);
-
-        return response()->json($hasil);
-    }
-
     public function export(Request $request)
     {
-        $query = $this->filtered($request);
+        $query = $this->filtered($request)->with(['category', 'variants', 'outletStocks']);
 
         return response()->streamDownload(function () use ($query) {
             $out = fopen('php://output', 'w');
-            $kolom = ['nama', 'sku', 'stok', 'satuan', 'harga', 'tipe', 'vendor', 'aktif', 'tanggal_dibuat', 'tanggal_diperbarui'];
-            fputcsv($out, $kolom, ',', '"', '');
+            $columns = [
+                'name', 'category', 'sku_prefix', 'base_unit', 'variant_name', 'sku', 'barcode',
+                'unit_name', 'qty_multiplier', 'base_price', 'total_stock', 'is_active',
+            ];
+            fputcsv($out, $columns, ',', '"', '');
+
+            $safe = fn ($val) => preg_match('/^[=+\-@]/', (string) $val) ? "'".$val : (string) $val;
 
             foreach ($query->lazy() as $product) {
-                $data = (new ProductResource($product))->resolve();
-                fputcsv($out, array_map(function ($k) use ($data) {
-                    $nilai = (string) $data[$k];
+                $totalStock = (int) $product->outletStocks->sum('stock_qty');
 
-                    // cegah formula injection di Excel
-                    return preg_match('/^[=+\-@]/', $nilai) ? "'".$nilai : $nilai;
-                }, $kolom), ',', '"', '');
+                foreach ($product->variants as $variant) {
+                    fputcsv($out, array_map($safe, [
+                        $product->name,
+                        $product->category?->name ?? '',
+                        $product->sku_prefix ?? '',
+                        $product->base_unit,
+                        $variant->name,
+                        $variant->sku,
+                        $variant->barcode ?? '',
+                        $variant->unit_name,
+                        $variant->qty_multiplier,
+                        $variant->base_price,
+                        $totalStock,
+                        $product->is_active ? 'true' : 'false',
+                    ]), ',', '"', '');
+                }
             }
+
             fclose($out);
-        }, 'produk.csv', ['Content-Type' => 'text/csv']);
+        }, 'products.csv', ['Content-Type' => 'text/csv']);
     }
 
     private function filtered(Request $request): Builder
@@ -209,89 +299,16 @@ class ProductController extends Controller
         $order = $request->query('order') === 'desc' ? 'desc' : 'asc';
 
         return Product::query()
+            ->when($request->has('is_active'), fn ($q) => $q->where('is_active', $request->boolean('is_active')))
             ->when($request->query('status') === 'aktif', fn ($q) => $q->where('is_active', true))
             ->when($request->query('status') === 'nonaktif', fn ($q) => $q->where('is_active', false))
+            ->when($request->query('category_id'), fn ($q, $id) => $q->where('category_id', $id))
             ->when($request->query('search'), fn ($q, $s) => $q->where(fn ($w) => $w
                 ->where('name', 'like', "%{$s}%")
-                ->orWhere('code', 'like', "%{$s}%")
-                ->orWhere('raw->Tags', 'like', "%{$s}%")))
-            ->when($request->query('tipe'), fn ($q, $v) => $q->where('type', $v))
-            ->when($request->query('vendor'), fn ($q, $v) => $q->where('vendor', $v))
+                ->orWhere('sku_prefix', 'like', "%{$s}%")
+                ->orWhereHas('variants', fn ($v) => $v
+                    ->where('sku', 'like', "%{$s}%")
+                    ->orWhere('barcode', 'like', "%{$s}%"))))
             ->orderBy($sort, $order);
-    }
-
-    private function rules(?Product $product = null): array
-    {
-        $wajib = $product ? ['sometimes', 'required'] : ['required'];
-
-        return [
-            'nama' => [...$wajib, 'string', 'max:255'],
-            'sku' => [...$wajib, 'string', 'max:50', Rule::unique('products', 'code')->ignore($product)],
-            'harga' => [...$wajib, 'integer', 'min:0'],
-            'stok' => ['sometimes', 'integer'],
-            'harga_beli' => ['nullable', 'integer', 'min:0'],
-            'satuan' => ['sometimes', 'required', 'string', 'max:20'],
-            'tipe' => ['nullable', 'string', 'max:255'],
-            'vendor' => ['nullable', 'string', 'max:255'],
-            'aktif' => ['sometimes', 'boolean'],
-        ];
-    }
-
-    // Dijalankan setelah semua produk tersimpan, karena komponen bisa muncul di baris bawah
-    private function simpanRelasi(array $stokToko, array $komposisi): void
-    {
-        $stok = [];
-        foreach ($stokToko as $id => $toko) {
-            foreach ($toko as $nama => $jumlah) {
-                $stok[] = ['product_id' => $id, 'outlet' => $nama, 'quantity' => $jumlah];
-            }
-        }
-
-        $idProduk = Product::pluck('id', 'code');
-        $komponen = [];
-        foreach ($komposisi as $id => $isi) {
-            if ($isi === '') {
-                continue;
-            }
-
-            [$sku, $jumlah] = array_pad(explode('|', $isi), 2, '');
-
-            if (! isset($idProduk[$sku]) || $jumlah === '') {
-                throw ValidationException::withMessages(['file' => "Komposisi tidak valid: $isi"]);
-            }
-
-            // di CSV, titik pada komposisi adalah pemisah ribuan: 1.000 = seribu
-            $komponen[] = [
-                'product_id' => $id,
-                'component_id' => $idProduk[$sku],
-                'quantity' => (float) str_replace('.', '', $jumlah),
-            ];
-        }
-
-        foreach (array_chunk(array_keys($komposisi), 500) as $ids) {
-            ProductStock::whereIn('product_id', $ids)->delete();
-            ProductComponent::whereIn('product_id', $ids)->delete();
-        }
-        foreach (array_chunk($stok, 500) as $bagian) {
-            ProductStock::insert($bagian);
-        }
-        foreach (array_chunk($komponen, 500) as $bagian) {
-            ProductComponent::insert($bagian);
-        }
-    }
-
-    // Nama field API -> nama kolom tabel
-    private function kolom(array $data): array
-    {
-        $peta = [
-            'nama' => 'name', 'sku' => 'code', 'stok' => 'stock', 'satuan' => 'unit', 'harga' => 'price',
-            'harga_beli' => 'buying_price', 'tipe' => 'type', 'vendor' => 'vendor', 'aktif' => 'is_active',
-        ];
-        $hasil = [];
-        foreach ($data as $field => $nilai) {
-            $hasil[$peta[$field]] = $nilai;
-        }
-
-        return $hasil;
     }
 }
